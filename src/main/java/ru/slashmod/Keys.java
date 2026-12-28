@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.InputConstants;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.InputEvent;
 import net.minecraftforge.client.event.RegisterKeyMappingsEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -15,7 +16,8 @@ public class Keys {
             key("slash", GLFW.GLFW_KEY_R),
             key("cross", GLFW.GLFW_KEY_G),
             key("dash", GLFW.GLFW_KEY_V),
-            key("arrow", GLFW.GLFW_KEY_B)
+            key("arrow", GLFW.GLFW_KEY_B),
+            key("mini", GLFW.GLFW_KEY_C)
     };
 
     private static KeyMapping key(String name, int code) {
@@ -37,6 +39,15 @@ public class Keys {
             if (event.phase != TickEvent.Phase.END || Minecraft.getInstance().player == null) return;
             for (int i = 0; i < KEYS.length; i++)
                 while (KEYS[i].consumeClick()) Net.sendUse(i);
+        }
+
+        /** ПКМ, пока стрела натянута, выпускает её. */
+        @SubscribeEvent
+        public static void click(InputEvent.InteractionKeyMappingTriggered event) {
+            if (!event.isUseItem() || !Effects.charging()) return;
+            event.setCanceled(true);
+            event.setSwingHand(false);
+            Net.sendUse(5);
         }
     }
 }

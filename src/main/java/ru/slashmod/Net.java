@@ -15,7 +15,9 @@ import java.util.function.Supplier;
 
 public class Net {
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
-            new ResourceLocation(SlashMod.ID, "main"), () -> "1", "1"::equals, "1"::equals);
+            new ResourceLocation(SlashMod.ID, "main"), () -> "2", "2"::equals, "2"::equals);
+
+    public static final int SLASH = 0, MINI = 1, DASH = 2, CHARGE = 3, FLY = 4, BOOM = 5, STOP = 6;
 
     /** Клиент -> сервер: какая способность нажата. */
     public record Use(int ability) {
@@ -30,34 +32,38 @@ public class Net {
         }
     }
 
-    /** Сервер -> клиент: нарисовать разрез. */
-    public record Slash(Vec3 center, Vec3 dir, float half) {
-        static void encode(Slash m, FriendlyByteBuf b) {
-            b.writeDouble(m.center.x); b.writeDouble(m.center.y); b.writeDouble(m.center.z);
-            b.writeDouble(m.dir.x); b.writeDouble(m.dir.y); b.writeDouble(m.dir.z);
-            b.writeFloat(m.half);
+    /** Сервер -> клиент: визуальный эффект. */
+    public record Fx(int type, int entity, Vec3 a, Vec3 b, float size, int delay) {
+        static void vec(FriendlyByteBuf buf, Vec3 v) {
+            buf.writeDouble(v.x); buf.writeDouble(v.y); buf.writeDouble(v.z);
         }
-        static Slash decode(FriendlyByteBuf b) {
-            return new Slash(new Vec3(b.readDouble(), b.readDouble(), b.readDouble()),
-                    new Vec3(b.readDouble(), b.readDouble(), b.readDouble()), b.readFloat());
+        static Vec3 vec(FriendlyByteBuf buf) {
+            return new Vec3(buf.readDouble(), buf.readDouble(), buf.readDouble());
         }
-        static void handle(Slash m, Supplier<NetworkEvent.Context> ctx) {
+        static void encode(Fx m, FriendlyByteBuf buf) {
+            buf.writeByte(m.type); buf.writeInt(m.entity); vec(buf, m.a); vec(buf, m.b);
+            buf.writeFloat(m.size); buf.writeInt(m.delay);
+        }
+        static Fx decode(FriendlyByteBuf buf) {
+            return new Fx(buf.readByte(), buf.readInt(), vec(buf), vec(buf), buf.readFloat(), buf.readInt());
+        }
+        static void handle(Fx m, Supplier<NetworkEvent.Context> ctx) {
             ctx.get().enqueueWork(() ->
-                    DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> SlashRenderer.add(m)));
+                    DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> () -> Effects.add(m)));
             ctx.get().setPacketHandled(true);
         }
     }
 
     public static void register() {
         CHANNEL.registerMessage(0, Use.class, Use::encode, Use::decode, Use::handle);
-        CHANNEL.registerMessage(1, Slash.class, Slash::encode, Slash::decode, Slash::handle);
+        CHANNEL.registerMessage(1, Fx.class, Fx::encode, Fx::decode, Fx::handle);
     }
 
     public static void sendUse(int ability) {
         CHANNEL.sendToServer(new Use(ability));
     }
 
-    public static void sendSlash(ServerPlayer p, Slash s) {
-        CHANNEL.send(PacketDistributor.TRACKING_ENTITY_AND_SELF.with(() -> p), s);
+    public static void send(ServerPlayer p, Fx fx) {
+        CHANNEL.send(PacketDistributor.TRACKING_ENTITY_AND_SELF.with(() -> p), fx);
     }
 }

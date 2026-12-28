@@ -15,7 +15,7 @@ import java.util.function.Supplier;
 
 public class Net {
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
-            new ResourceLocation(SlashMod.ID, "main"), () -> "2", "2"::equals, "2"::equals);
+            new ResourceLocation(SlashMod.ID, "main"), () -> "3", "3"::equals, "3"::equals);
 
     public static final int SLASH = 0, MINI = 1, DASH = 2, CHARGE = 3, FLY = 4, BOOM = 5, STOP = 6;
 
@@ -33,7 +33,10 @@ public class Net {
     }
 
     /** Сервер -> клиент: визуальный эффект. */
-    public record Fx(int type, int entity, Vec3 a, Vec3 b, float size, int delay) {
+    public record Fx(int type, int entity, Vec3 a, Vec3 b, Vec3 c, float size, int delay) {
+        public Fx(int type, int entity, Vec3 a, Vec3 b, float size, int delay) {
+            this(type, entity, a, b, Vec3.ZERO, size, delay);
+        }
         static void vec(FriendlyByteBuf buf, Vec3 v) {
             buf.writeDouble(v.x); buf.writeDouble(v.y); buf.writeDouble(v.z);
         }
@@ -41,11 +44,11 @@ public class Net {
             return new Vec3(buf.readDouble(), buf.readDouble(), buf.readDouble());
         }
         static void encode(Fx m, FriendlyByteBuf buf) {
-            buf.writeByte(m.type); buf.writeInt(m.entity); vec(buf, m.a); vec(buf, m.b);
+            buf.writeByte(m.type); buf.writeInt(m.entity); vec(buf, m.a); vec(buf, m.b); vec(buf, m.c);
             buf.writeFloat(m.size); buf.writeInt(m.delay);
         }
         static Fx decode(FriendlyByteBuf buf) {
-            return new Fx(buf.readByte(), buf.readInt(), vec(buf), vec(buf), buf.readFloat(), buf.readInt());
+            return new Fx(buf.readByte(), buf.readInt(), vec(buf), vec(buf), vec(buf), buf.readFloat(), buf.readInt());
         }
         static void handle(Fx m, Supplier<NetworkEvent.Context> ctx) {
             ctx.get().enqueueWork(() ->

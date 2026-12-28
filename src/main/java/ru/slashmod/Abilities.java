@@ -32,19 +32,21 @@ import java.util.*;
 public class Abilities {
     // Настройки: уменьшай, если лагает
     private static final int BLOCKS_PER_TICK = 1500;
-    private static final float SLASH_HALF = 32;      // половина длины разреза
-    private static final int SLASH_DEPTH = 12;       // насколько глубоко режет
+    private static final float SLASH_HALF = 14;      // половина длины летящего разреза
     private static final float DAMAGE = 30;
     private static final float MINI_DAMAGE = 8;
     private static final float ARROW_POWER = 9;      // TNT = 4
-    private static final int CHARGE = 14;            // замах перед разрезом, тики
-    public static final int SWEEP = 12;              // за сколько тиков разрез проходит всю длину
+    private static final int CHARGE = 5;             // замах перед разрезом, тики
+    public static final double SPEED = 3;            // блоков за тик
+    public static final double RANGE = 72;           // дальность полёта
 
-    private record Cell(BlockPos pos, double s) {}
     private static final class Slash {
         ServerPlayer owner; ServerLevel level;
-        Vec3 origin, dir, inward, normal;
-        int age, next; List<Cell> cells;
+        Vec3 origin, look, dir, side;
+        int age, delay; double done = 2;
+        final Set<BlockPos> queued = new HashSet<>();
+        final ArrayDeque<BlockPos> blocks = new ArrayDeque<>();
+        final Set<UUID> hit = new HashSet<>();
     }
     private static final class Arrow {
         ServerPlayer owner; ServerLevel level; Vec3 pos, step; int life = 60;
@@ -63,12 +65,12 @@ public class Abilities {
         long now = p.serverLevel().getGameTime();
         String key = p.getUUID() + ":" + ability;
         if (now < COOLDOWN.getOrDefault(key, 0L)) return;
-        int[] delay = {20, 40, 12, 60, 5};
+        int[] delay = {10, 30, 12, 60, 5};
         COOLDOWN.put(key, now + delay[ability]);
 
         switch (ability) {
             case 0 -> slash(p, p.getRandom().nextBoolean() ? 40 : -40, 0);
-            case 1 -> { slash(p, 45, 0); slash(p, -45, 9); }
+            case 1 -> { slash(p, 45, 0); slash(p, -45, 5); }
             case 2 -> dash(p, now);
             case 3 -> {
                 CHARGING.put(p.getUUID(), now + 300);
@@ -79,89 +81,68 @@ public class Abilities {
         }
     }
 
+    /** Разрез вылетает из игрока и летит вперёд. */
     private static void slash(ServerPlayer p, double degrees, int extraDelay) {
-        ServerLevel level = p.serverLevel();
         Vec3 look = p.getLookAngle();
-        Vec3 eye = p.getEyePosition();
         double yaw = Math.toRadians(p.getYRot());
         Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
         Vec3 up = right.cross(look).normalize();
         double a = Math.toRadians(degrees);
-        Vec3 dir = right.scale(Math.cos(a)).add(up.scale(Math.sin(a)));
-
-        // разрез ложится на ту поверхность, куда смотришь: на стену или на землю
-        BlockHitResult hit = level.clip(new ClipContext(eye, eye.add(look.scale(64)),
-                ClipContext.Block.COLLIDER, ClipContext.Fluid.ANY, p));
         Slash s = new Slash();
         s.owner = p;
-        s.level = level;
-        if (hit.getType() == HitResult.Type.MISS) {
-            s.origin = eye.add(look.scale(20));
-            s.inward = look;
-            s.normal = look.scale(-1);
-            s.dir = dir;
-        } else {
-            s.normal = Vec3.atLowerCornerOf(hit.getDirection().getNormal());
-            s.inward = s.normal.scale(-1);
-            s.origin = hit.getLocation();
-            Vec3 flat = dir.subtract(s.normal.scale(dir.dot(s.normal)));
-            s.dir = flat.lengthSqr() < 0.01 ? right : flat.normalize();
-        }
-        s.age = -extraDelay;
+        s.level = p.serverLevel();
+        s.origin = p.getEyePosition();
+        s.look = look;
+        s.dir = right.scale(Math.cos(a)).add(up.scale(Math.sin(a)));
+        s.side = look.cross(s.dir).normalize();
+        s.delay = CHARGE + extraDelay;
         SLASHES.add(s);
-        Net.send(p, new Net.Fx(Net.SLASH, p.getId(), s.origin.add(s.normal.scale(0.4)), s.dir,
-                SLASH_HALF, CHARGE + extraDelay));
+        Net.send(p, new Net.Fx(Net.SLASH, p.getId(), s.origin, look, s.dir, SLASH_HALF, s.delay));
         p.swing(InteractionHand.MAIN_HAND, true);
-        sound(p, SoundEvents.BEACON_POWER_SELECT, 1.8F);
+        sound(p, SoundEvents.TRIDENT_RIPTIDE_3, 1.5F);
     }
 
-    /** Замах закончился: считаем, какие блоки попадают под разрез, и бьём мобов. */
-    private static void prepare(Slash s) {
-        Vec3 side = s.inward.cross(s.dir).normalize();
-        Map<BlockPos, Double> found = new HashMap<>();
-        for (double t = -SLASH_HALF; t <= SLASH_HALF; t += 0.6)
-            for (double f = -5; f <= SLASH_DEPTH; f += 0.6) {
-                // сверху широко, в глубину сужается, как настоящий порез
-                double width = f < SLASH_DEPTH / 2.0 ? 1.0 : 0.3;
-                for (double n = -width; n <= width; n += 0.6) {
-                    BlockPos pos = BlockPos.containing(s.origin.add(s.dir.scale(t)).add(s.inward.scale(f)).add(side.scale(n)));
-                    if (s.level.isLoaded(pos) && !s.level.getBlockState(pos).isAir()) found.putIfAbsent(pos, t);
+    /** Двигает разрез вперёд и режет всё на пути. Возвращает true, когда всё сделано. */
+    private static boolean advance(Slash s, int[] budget) {
+        if (++s.age < s.delay) return false;
+        if (s.age == s.delay) sound(s.owner, SoundEvents.PLAYER_ATTACK_SWEEP, 0.5F);
+        double front = Math.min(RANGE, 2 + SPEED * (s.age - s.delay));
+        if (front > s.done) {
+            for (double d = s.done; d <= front; d += 0.6)
+                for (double t = -SLASH_HALF; t <= SLASH_HALF; t += 0.6) {
+                    // та же дуга, что и на экране: концы отстают от середины
+                    double k = t / SLASH_HALF, back = d - 3 * k * k;
+                    for (double w = -0.6; w <= 0.6; w += 0.6) {
+                        BlockPos pos = BlockPos.containing(s.origin.add(s.look.scale(back))
+                                .add(s.dir.scale(t)).add(s.side.scale(w)));
+                        if (s.level.isLoaded(pos) && !s.level.getBlockState(pos).isAir() && s.queued.add(pos))
+                            s.blocks.add(pos);
+                    }
+                }
+            AABB area = new AABB(s.origin, s.origin.add(s.look.scale(front))).inflate(SLASH_HALF);
+            for (LivingEntity e : s.level.getEntitiesOfClass(LivingEntity.class, area,
+                    m -> m != s.owner && m.isAlive() && !s.hit.contains(m.getUUID()))) {
+                Vec3 rel = e.getBoundingBox().getCenter().subtract(s.origin);
+                double d = rel.dot(s.look);
+                if (d > 0 && d <= front + 1 && Math.abs(rel.dot(s.dir)) < SLASH_HALF && Math.abs(rel.dot(s.side)) < 2) {
+                    s.hit.add(e.getUUID());
+                    e.hurt(s.owner.damageSources().playerAttack(s.owner), DAMAGE);
                 }
             }
-        s.cells = new ArrayList<>(found.size());
-        found.forEach((pos, t) -> s.cells.add(new Cell(pos, t)));
-        s.cells.sort(Comparator.comparingDouble(Cell::s));
-
-        AABB area = new AABB(s.origin, s.origin).inflate(SLASH_HALF + 4);
-        for (LivingEntity e : s.level.getEntitiesOfClass(LivingEntity.class, area, m -> m != s.owner && m.isAlive())) {
-            Vec3 rel = e.getBoundingBox().getCenter().subtract(s.origin);
-            double f = rel.dot(s.inward);
-            if (f > -6 && f < SLASH_DEPTH && Math.abs(rel.dot(s.dir)) < SLASH_HALF && Math.abs(rel.dot(side)) < 3)
-                e.hurt(s.owner.damageSources().playerAttack(s.owner), DAMAGE);
+            s.done = front;
         }
-        sound(s.owner, SoundEvents.PLAYER_ATTACK_SWEEP, 0.5F);
-        sound(s.owner, SoundEvents.TRIDENT_RIPTIDE_3, 1.4F);
-    }
-
-    /** Ломает блоки вслед за фронтом разреза. Возвращает true, когда всё сделано. */
-    private static boolean advance(Slash s, int[] budget) {
-        if (++s.age < CHARGE) return false;
-        if (s.cells == null) prepare(s);
-        double front = -SLASH_HALF + 2 * SLASH_HALF * Math.min(1.0, (s.age - CHARGE + 1) / (double) SWEEP);
-        while (s.next < s.cells.size() && s.cells.get(s.next).s() <= front && budget[0] > 0) {
-            BlockPos pos = s.cells.get(s.next++).pos();
+        int count = 0;
+        while (!s.blocks.isEmpty() && budget[0] > 0) {
+            BlockPos pos = s.blocks.poll();
             budget[0]--;
-            if (!s.level.isLoaded(pos)) continue;
             BlockState state = s.level.getBlockState(pos);
             // не трогаем бедрок и блоки с содержимым (сундуки, печи)
             if (state.isAir() || state.getDestroySpeed(s.level, pos) < 0 || state.hasBlockEntity()) continue;
             s.level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
-            if (s.next % 30 == 0 && !state.getFluidState().isSource()) {
-                particles(s.level, new BlockParticleOption(ParticleTypes.BLOCK, state), Vec3.atCenterOf(pos), 12, 0.8);
-                particles(s.level, ParticleTypes.LARGE_SMOKE, Vec3.atCenterOf(pos), 1, 0.5);
-            }
+            if (count++ % 30 == 0 && !state.getFluidState().isSource())
+                particles(s.level, new BlockParticleOption(ParticleTypes.BLOCK, state), Vec3.atCenterOf(pos), 10, 0.8);
         }
-        return s.next >= s.cells.size() && s.age >= CHARGE + SWEEP;
+        return front >= RANGE && s.blocks.isEmpty();
     }
 
     /** Обычный мелкий разрез по тому, на кого смотришь. */

@@ -25,7 +25,6 @@ import java.util.Random;
 public class Effects {
     private static final ResourceLocation ARROW = new ResourceLocation(SlashMod.ID, "textures/arrow.png");
     private static final ResourceLocation BOOM = new ResourceLocation(SlashMod.ID, "textures/boom.png");
-    private static final int HOLD = 90;   // сколько тиков разрез висит после прохода
 
     private static final class Active {
         Net.Fx fx; int age, life; long seed = new Random().nextLong();
@@ -44,7 +43,7 @@ public class Effects {
         Active a = new Active();
         a.fx = fx;
         a.life = switch (fx.type()) {
-            case Net.SLASH -> fx.delay() + Abilities.SWEEP + HOLD;
+            case Net.SLASH -> fx.delay() + (int) (Abilities.RANGE / Abilities.SPEED) + 10;
             case Net.MINI -> 12;
             case Net.DASH -> 9;
             case Net.CHARGE -> 300;
@@ -66,7 +65,7 @@ public class Effects {
         if (!Minecraft.getInstance().isPaused()) ACTIVE.removeIf(a -> ++a.age >= a.life);
     }
 
-    // ---------- экран: затемнение перед разрезом и красная вспышка ----------
+    // ---------- экран: затемнение и красная вспышка ----------
 
     @SubscribeEvent
     public static void overlay(RenderGuiEvent.Post event) {
@@ -77,8 +76,8 @@ public class Effects {
         for (Active a : ACTIVE) {
             if (a.fx.type() != Net.SLASH || a.fx.entity() != mc.player.getId()) continue;
             float t = a.age + event.getPartialTick() - a.fx.delay();
-            if (t > -12 && t < 0) {
-                g.fill(0, 0, w, h, argb((int) (110 * (t + 12) / 12), 10, 0, 8));
+            if (t > -5 && t < 0) {
+                g.fill(0, 0, w, h, argb((int) (110 * (t + 5) / 5), 10, 0, 8));
             } else if (t >= 0 && t < 5) {
                 int alpha = (int) (170 * (1 - t / 5));
                 g.fill(0, 0, w, h, argb(alpha, 190, 0, 10));
@@ -123,13 +122,9 @@ public class Effects {
         for (Active a : ACTIVE) {
             float t = a.age + partial;
             switch (a.fx.type()) {
-                case Net.SLASH -> slash(buf, m, cam, a, t, partial);
+                case Net.SLASH -> slash(buf, m, cam, a, t);
                 case Net.MINI -> mini(buf, m, cam, a, t);
                 case Net.DASH -> dash(buf, m, cam, a, t);
-                case Net.CHARGE -> {
-                    Entity e = entity(a);
-                    if (e != null) circle(buf, m, e.getPosition(partial).add(0, 0.05, 0), 2.2, t, 220);
-                }
                 default -> {}
             }
         }
@@ -149,11 +144,15 @@ public class Effects {
                 Entity e = entity(a);
                 if (e == null) continue;
                 Vec3 look = e.getViewVector(partial);
-                Vec3 right = look.cross(new Vec3(0, 1, 0)).normalize();
-                Vec3 tip = e.getEyePosition(partial).add(look.scale(2.4)).add(0, -0.55, 0).add(right.scale(-0.4));
-                float grow = Math.min(1, t / 20F);
-                arrow(buf, m, cam, tip, look.scale(0.6).subtract(right.scale(0.8)).normalize(),
-                        2.6 * grow, 0.8 * grow, t);
+                double yaw = Math.toRadians(e.getViewYRot(partial));
+                Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
+                Vec3 up = right.cross(look).normalize();
+                Vec3 eye = e.getEyePosition(partial);
+                Vec3 tail = eye.add(look.scale(0.9)).add(right.scale(0.62)).add(up.scale(-0.46));
+                Vec3 tip = eye.add(look.scale(2.7)).add(right.scale(0.28)).add(up.scale(-0.3));
+                double grow = Math.min(1, 0.3 + t / 12);
+                Vec3 axis = tip.subtract(tail);
+                arrow(buf, m, cam, tail.add(axis.scale(grow)), axis.normalize(), axis.length() * grow, 0.42, t);
             }
         }
         Tesselator.getInstance().end();
@@ -175,55 +174,57 @@ public class Effects {
         return Minecraft.getInstance().level.getEntity(a.fx.entity());
     }
 
-    private static void slash(BufferBuilder buf, Matrix4f m, Vec3 cam, Active a, float t, float partial) {
+    /** Летящий разрез: дуга с чёрной серединой и красными кромками, за ней след. */
+    private static void slash(BufferBuilder buf, Matrix4f m, Vec3 cam, Active a, float t) {
         float s = t - a.fx.delay();
-        if (s < 0) {                                           // замах: круг под ногами и искра в руке
-            Entity e = entity(a);
-            if (e == null || s < -20) return;
-            circle(buf, m, e.getPosition(partial).add(0, 0.05, 0), 2.0, t, 230);
-            Vec3 hand = e.getEyePosition(partial).add(e.getViewVector(partial).scale(1.2)).add(0, -0.3, 0);
-            Random r = new Random(a.seed + (int) t);
-            for (int i = 0; i < 9; i++)
-                ribbon(buf, m, cam, hand, hand.add(rand(r).scale(1.2)), 0.05, 0.4, 255, 40, 60, 255);
-            return;
-        }
-        float grow = Math.min(1, s / Abilities.SWEEP);
-        float left = a.life - t;
-        float fade = Math.max(0, Math.min(1, left / 15F));
-        boolean white = left < 30;                              // перед исчезновением белеет
-        Vec3 dir = a.fx.b();
-        Vec3 from = a.fx.a().subtract(dir.scale(a.fx.size()));
-        Vec3 head = from.add(dir.scale(2 * a.fx.size() * grow));
-        Vec3 across = dir.cross(cam.subtract(a.fx.a())).normalize();
+        if (s < 0) return;
+        double front = Math.min(Abilities.RANGE, 2 + Abilities.SPEED * s);
+        float fade = Math.max(0, Math.min(1, (a.life - t) / 10F));
+        Vec3 origin = a.fx.a(), look = a.fx.b(), dir = a.fx.c();
+        double half = a.fx.size() * Math.min(1, 0.25 + s / 4);       // раскрывается на лету
 
-        if (white) {
-            ribbon(buf, m, cam, from, head, 0.7, 0.35, 255, 255, 255, (int) (220 * fade));
-        } else {
-            ribbon(buf, m, cam, from, head, 2.6, 0.5, 255, 0, 25, (int) (55 * fade));      // свечение
-            ribbon(buf, m, cam, from, head, 1.25, 0.35, 120, 0, 8, (int) (235 * fade));    // тёмно-красное тело
-            ribbon(buf, m, cam, from, head, 0.5, 0.35, 8, 0, 0, (int) (255 * fade));       // чёрная сердцевина
-            for (int side = -1; side <= 1; side += 2) {                                    // яркие кромки
-                Vec3 off = across.scale(side * 0.55);
-                ribbon(buf, m, cam, from.add(off), head.add(off), 0.14, 0.3, 255, 35, 55, (int) (255 * fade));
-            }
+        blade(buf, m, cam, origin, look, dir, front, half, 3.4, 255, 0, 25, (int) (60 * fade));
+        blade(buf, m, cam, origin, look, dir, front, half, 2.0, 225, 0, 25, (int) (240 * fade));
+        blade(buf, m, cam, origin, look, dir, front - 0.15, half, 1.0, 10, 0, 0, (int) (255 * fade));
+        blade(buf, m, cam, origin, look, dir, front + 0.35, half, 0.18, 255, 190, 195, (int) (255 * fade));
+        for (int i = 1; i <= 3; i++) {                               // остаточные следы
+            double d = front - i * 1.8;
+            if (d > 2) blade(buf, m, cam, origin, look, dir, d, half, 0.7, 150, 0, 15, (int) ((150 - 40 * i) * fade));
         }
-        Random r = new Random(a.seed);                          // рваные края и осколки
-        for (int i = 0; i < 90; i++) {
-            double k = r.nextDouble();
-            Vec3 off = across.scale((r.nextDouble() - 0.5) * 2.4).add(rand(r).scale(0.4));
-            double len = 0.5 + r.nextDouble() * 3;
-            double drift = r.nextDouble() < 0.3 ? s * 0.03 : 0;  // часть осколков разлетается
-            if (k > grow) continue;
-            Vec3 p = from.add(dir.scale(2 * a.fx.size() * k)).add(off.scale(1 + drift));
-            int red = white ? 255 : 90 + r.nextInt(165);
-            ribbon(buf, m, cam, p, p.add(dir.scale(len)).add(off.scale(0.15)), 0.12, 0.5,
-                    red, white ? 255 : 0, white ? 255 : 15, (int) (230 * fade));
+        Random r = new Random(a.seed);
+        for (int i = 0; i < 46; i++) {                               // штрихи, тянущиеся за разрезом
+            double k = r.nextDouble() * 2 - 1;
+            double len = 2 + r.nextDouble() * 9;
+            Vec3 p = point(origin, look, dir, front, half, k).add(rand(r).scale(1.2));
+            double length = Math.min(len, Math.max(0, front - 2));
+            ribbon(buf, m, cam, p.subtract(look.scale(length)), p, 0.1, 0.6,
+                    90 + r.nextInt(165), 0, 15, (int) (210 * fade));
         }
-        if (grow < 1) {                                          // горящий кончик, пока разрез идёт
-            for (int i = 0; i < 12; i++) {
-                Vec3 v = rand(r).scale(3);
-                ribbon(buf, m, cam, head, head.add(v), 0.18, 0.4, 255, 150, 160, 255);
+    }
+
+    private static Vec3 point(Vec3 origin, Vec3 look, Vec3 dir, double front, double half, double k) {
+        return origin.add(look.scale(front - 3 * k * k)).add(dir.scale(half * k));
+    }
+
+    private static void blade(BufferBuilder buf, Matrix4f m, Vec3 cam, Vec3 origin, Vec3 look, Vec3 dir,
+                              double front, double half, double width, int red, int green, int blue, int alpha) {
+        int parts = 32;
+        Vec3 prevA = null, prevB = null;
+        for (int i = 0; i <= parts; i++) {
+            double k = -1 + 2.0 * i / parts;
+            Vec3 p = point(origin, look, dir, front, half, k);
+            Vec3 next = point(origin, look, dir, front, half, k + 0.02);
+            double w = width * Math.pow(Math.max(0, 1 - k * k), 0.6) / 2;
+            Vec3 side = next.subtract(p).cross(cam.subtract(p)).normalize().scale(w);
+            Vec3 qa = p.add(side), qb = p.subtract(side);
+            if (prevA != null) {
+                vertex(buf, m, prevA, red, green, blue, alpha);
+                vertex(buf, m, qa, red, green, blue, alpha);
+                vertex(buf, m, qb, red, green, blue, alpha);
+                vertex(buf, m, prevB, red, green, blue, alpha);
             }
+            prevA = qa;
+            prevB = qb;
         }
     }
 
@@ -242,10 +243,10 @@ public class Effects {
         }
         for (int i = 1; i < 8; i++) {                            // белые звёздочки по пути
             Vec3 p = from.add(axis.scale(go * i / 8.0)).add(rand(r).scale(0.5));
-            double size = 0.3 * fade;
-            ribbon(buf, m, cam, p.add(0, -size, 0), p.add(0, size, 0), 0.09, 1, 255, 255, 255, 255);
+            double size = 0.16 * fade;
+            ribbon(buf, m, cam, p.add(0, -size, 0), p.add(0, size, 0), 0.05, 1, 255, 255, 255, 255);
             Vec3 across = new Vec3(0, 1, 0).cross(cam.subtract(p)).normalize().scale(size);
-            ribbon(buf, m, cam, p.subtract(across), p.add(across), 0.09, 1, 255, 255, 255, 255);
+            ribbon(buf, m, cam, p.subtract(across), p.add(across), 0.05, 1, 255, 255, 255, 255);
         }
     }
 
@@ -260,39 +261,6 @@ public class Effects {
             ribbon(buf, m, cam, from.add(off).add(axis.scale(start)), from.add(off).add(axis.scale(start + 0.6)),
                     0.09, 0.4, light ? 255 : 0, light ? 255 : 0, light ? 255 : 0, (int) (230 * fade));
         }
-    }
-
-    /** Свой магический круг под ногами: два кольца, спицы и звезда. */
-    private static void circle(BufferBuilder buf, Matrix4f m, Vec3 c, double radius, float t, int alpha) {
-        double grow = Math.min(1, 0.3 + t / 10);
-        double r = radius * grow, spin = t * 0.08;
-        ring(buf, m, c, r, 0.14, alpha);
-        ring(buf, m, c, r * 0.72, 0.07, alpha);
-        for (int i = 0; i < 12; i++) {
-            double a = spin + i * Math.PI / 6;
-            line(buf, m, ringPoint(c, r * 0.72, a), ringPoint(c, r, a), 0.07, alpha);
-        }
-        for (int i = 0; i < 6; i++) {
-            double a = -spin + i * Math.PI / 3;
-            line(buf, m, ringPoint(c, r * 0.72, a), ringPoint(c, r * 0.72, a + 2 * Math.PI / 3), 0.05, alpha);
-        }
-    }
-
-    private static Vec3 ringPoint(Vec3 c, double r, double a) {
-        return c.add(Math.cos(a) * r, 0, Math.sin(a) * r);
-    }
-
-    private static void ring(BufferBuilder buf, Matrix4f m, Vec3 c, double r, double width, int alpha) {
-        for (int i = 0; i < 40; i++)
-            line(buf, m, ringPoint(c, r, i * Math.PI / 20), ringPoint(c, r, (i + 1) * Math.PI / 20), width, alpha);
-    }
-
-    private static void line(BufferBuilder buf, Matrix4f m, Vec3 a, Vec3 b, double width, int alpha) {
-        Vec3 side = b.subtract(a).cross(new Vec3(0, 1, 0)).normalize().scale(width / 2);
-        vertex(buf, m, a.add(side), 255, 20, 50, alpha);
-        vertex(buf, m, b.add(side), 255, 20, 50, alpha);
-        vertex(buf, m, b.subtract(side), 255, 20, 50, alpha);
-        vertex(buf, m, a.subtract(side), 255, 20, 50, alpha);
     }
 
     private static Vec3 rand(Random r) {

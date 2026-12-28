@@ -17,7 +17,8 @@ public class Keys {
             key("cross", GLFW.GLFW_KEY_G),
             key("dash", GLFW.GLFW_KEY_V),
             key("arrow", GLFW.GLFW_KEY_B),
-            key("mini", GLFW.GLFW_KEY_C)
+            key("mini", GLFW.GLFW_KEY_C),
+            key("web", GLFW.GLFW_KEY_Z)
     };
 
     private static KeyMapping key(String name, int code) {
@@ -38,7 +39,7 @@ public class Keys {
         public static void tick(TickEvent.ClientTickEvent event) {
             if (event.phase != TickEvent.Phase.END || Minecraft.getInstance().player == null) return;
             for (int i = 0; i < KEYS.length; i++)
-                while (KEYS[i].consumeClick()) Net.sendUse(i);
+                while (KEYS[i].consumeClick()) Net.sendUse(i == 5 ? 6 : i);   // 5 занято выпуском стрелы
         }
 
         /** ПКМ, пока стрела натянута, выпускает её. */

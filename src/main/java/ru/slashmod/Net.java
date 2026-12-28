@@ -15,9 +15,9 @@ import java.util.function.Supplier;
 
 public class Net {
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
-            new ResourceLocation(SlashMod.ID, "main"), () -> "3", "3"::equals, "3"::equals);
+            new ResourceLocation(SlashMod.ID, "main"), () -> "4", "4"::equals, "4"::equals);
 
-    public static final int SLASH = 0, MINI = 1, DASH = 2, CHARGE = 3, FLY = 4, BOOM = 5, STOP = 6;
+    public static final int SLASH = 0, MINI = 1, DASH = 2, CHARGE = 3, FLY = 4, BOOM = 5, STOP = 6, WEB = 7;
 
     /** Клиент -> сервер: какая способность нажата. */
     public record Use(int ability) {

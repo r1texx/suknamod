@@ -52,6 +52,15 @@ public class Abilities {
         ServerPlayer owner; ServerLevel level; Vec3 pos, step; int life = 60;
     }
 
+    private static final double WEB_RADIUS = 24;
+    private static final int WEB_GROW = 14;          // за сколько тиков паутина расползается
+
+    private record Cell(BlockPos pos, double r) {}
+    private static final class Web {
+        ServerLevel level; List<Cell> cells; int age, next;
+    }
+    private static final List<Web> WEBS = new ArrayList<>();
+    private static final Set<UUID> AIR_DASH_USED = new HashSet<>();
     private static final List<Slash> SLASHES = new ArrayList<>();
     private static final List<Arrow> ARROWS = new ArrayList<>();
     private static final Map<UUID, Long> CHARGING = new HashMap<>();
@@ -60,12 +69,13 @@ public class Abilities {
 
     /** 0 разрез, 1 крест, 2 рывок, 3 стрела, 4 мелкий разрез, 5 выпустить стрелу. */
     public static void use(ServerPlayer p, int ability) {
-        if (ability < 0 || ability > 5) return;
+        if (ability < 0 || ability > 6) return;
         if (ability == 5) { release(p); return; }
         long now = p.serverLevel().getGameTime();
         String key = p.getUUID() + ":" + ability;
         if (now < COOLDOWN.getOrDefault(key, 0L)) return;
-        int[] delay = {10, 30, 12, 60, 5};
+        int[] delay = {10, 30, 12, 60, 5, 0, 50};
+        if (ability == 2 && AIR_DASH_USED.contains(p.getUUID())) return;   // в воздухе только один рывок
         COOLDOWN.put(key, now + delay[ability]);
 
         switch (ability) {
@@ -78,6 +88,7 @@ public class Abilities {
                 sound(p, SoundEvents.FIRECHARGE_USE, 0.6F);
             }
             case 4 -> mini(p);
+            case 6 -> web(p);
         }
     }
 
@@ -182,13 +193,87 @@ public class Abilities {
 
     private static void dash(ServerPlayer p, long now) {
         Vec3 look = p.getLookAngle();
-        p.setDeltaMovement(look.scale(2.6).add(0, 0.2, 0));
+        // вверх рывок слабый, чтобы нельзя было улетать в небо
+        p.setDeltaMovement(look.x * 2.6, Math.max(-2.0, Math.min(0.45, look.y * 1.2 + 0.2)), look.z * 2.6);
+        AIR_DASH_USED.add(p.getUUID());
         p.hurtMarked = true;
         p.resetFallDistance();
         NO_FALL.put(p.getUUID(), now + 200);
         Vec3 from = p.position().add(0, 1, 0);
         Net.send(p, new Net.Fx(Net.DASH, p.getId(), from, from.add(look.scale(12)), 0, 0));
         sound(p, SoundEvents.ENDER_DRAGON_FLAP, 1.6F);
+    }
+
+    /** Паутина разрезов по поверхности, на которую смотришь. */
+    private static void web(ServerPlayer p) {
+        ServerLevel level = p.serverLevel();
+        Vec3 eye = p.getEyePosition(), look = p.getLookAngle();
+        BlockHitResult hit = level.clip(new ClipContext(eye, eye.add(look.scale(48)),
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.ANY, p));
+        if (hit.getType() == HitResult.Type.MISS)          // смотришь в небо: паутина под ногами
+            hit = level.clip(new ClipContext(eye, eye.add(0, -16, 0),
+                    ClipContext.Block.COLLIDER, ClipContext.Fluid.ANY, p));
+        if (hit.getType() == HitResult.Type.MISS) return;
+
+        Vec3 origin = hit.getLocation();
+        Vec3 normal = Vec3.atLowerCornerOf(hit.getDirection().getNormal());
+        long seed = p.getRandom().nextLong();
+        Map<BlockPos, Double> found = new HashMap<>();
+        for (Vec3[] line : WebShape.lines(origin, normal, WEB_RADIUS, seed)) {
+            double length = line[0].distanceTo(line[1]);
+            for (double d = 0; d <= length; d += 0.5) {
+                Vec3 at = line[0].lerp(line[1], d / Math.max(0.01, length));
+                double r = at.distanceTo(origin);
+                for (double depth = -5; depth <= 6; depth += 0.6) {
+                    BlockPos pos = BlockPos.containing(at.subtract(normal.scale(depth)));
+                    if (level.isLoaded(pos) && !level.getBlockState(pos).isAir()) found.putIfAbsent(pos, r);
+                }
+            }
+        }
+        Web w = new Web();
+        w.level = level;
+        w.cells = new ArrayList<>(found.size());
+        found.forEach((pos, r) -> w.cells.add(new Cell(pos, r)));
+        w.cells.sort(Comparator.comparingDouble(Cell::r));
+        WEBS.add(w);
+
+        for (LivingEntity e : level.getEntitiesOfClass(LivingEntity.class,
+                new AABB(origin, origin).inflate(WEB_RADIUS), m -> m != p && m.isAlive())) {
+            Vec3 rel = e.getBoundingBox().getCenter().subtract(origin);
+            if (rel.length() < WEB_RADIUS && Math.abs(rel.dot(normal)) < 5)
+                e.hurt(p.damageSources().playerAttack(p), DAMAGE);
+        }
+        Net.send(p, new Net.Fx(Net.WEB, p.getId(), origin, normal, new Vec3(Double.longBitsToDouble(seed), 0, 0),
+                (float) WEB_RADIUS, CHARGE));
+        p.swing(InteractionHand.MAIN_HAND, true);
+        level.playSound(null, origin.x, origin.y, origin.z, SoundEvents.TRIDENT_THUNDER, SoundSource.PLAYERS, 1.5F, 1.6F);
+        sound(p, SoundEvents.PLAYER_ATTACK_SWEEP, 0.5F);
+    }
+
+    private static boolean spread(Web w, int[] budget) {
+        if (++w.age < CHARGE) return false;
+        double front = WEB_RADIUS * Math.min(1.0, (w.age - CHARGE + 1) / (double) WEB_GROW) + 1;
+        int count = 0;
+        while (w.next < w.cells.size() && w.cells.get(w.next).r() <= front && budget[0] > 0) {
+            BlockPos pos = w.cells.get(w.next++).pos();
+            budget[0]--;
+            BlockState state = w.level.getBlockState(pos);
+            if (state.isAir() || state.getDestroySpeed(w.level, pos) < 0 || state.hasBlockEntity()) continue;
+            w.level.setBlock(pos, Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS | Block.UPDATE_KNOWN_SHAPE);
+            if (count++ % 30 == 0 && !state.getFluidState().isSource())
+                particles(w.level, new BlockParticleOption(ParticleTypes.BLOCK, state), Vec3.atCenterOf(pos), 10, 0.8);
+        }
+        return w.next >= w.cells.size() && w.age >= CHARGE + WEB_GROW;
+    }
+
+    @SubscribeEvent
+    public static void landed(TickEvent.PlayerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || !(event.player instanceof ServerPlayer p)) return;
+        Long until = NO_FALL.get(p.getUUID());
+        // сразу после рывка сервер ещё считает, что игрок на земле, поэтому ждём полсекунды
+        boolean fresh = until != null && until - p.level().getGameTime() > 190;
+        if (!fresh && (p.onGround() || p.isInWater() || p.getAbilities().flying))
+            AIR_DASH_USED.remove(p.getUUID());
     }
 
     private static void release(ServerPlayer p) {
@@ -241,6 +326,7 @@ public class Abilities {
         if (event.phase != TickEvent.Phase.END) return;
         int[] budget = {BLOCKS_PER_TICK};
         SLASHES.removeIf(s -> advance(s, budget));
+        WEBS.removeIf(w -> spread(w, budget));
         ARROWS.removeIf(Abilities::fly);
         CHARGING.entrySet().removeIf(e -> {
             ServerPlayer p = event.getServer().getPlayerList().getPlayer(e.getKey());
@@ -260,6 +346,8 @@ public class Abilities {
     @SubscribeEvent
     public static void stop(ServerStoppingEvent event) {
         SLASHES.clear();
+        WEBS.clear();
+        AIR_DASH_USED.clear();
         ARROWS.clear();
         CHARGING.clear();
         COOLDOWN.clear();

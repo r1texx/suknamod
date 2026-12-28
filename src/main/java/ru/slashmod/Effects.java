@@ -23,11 +23,11 @@ import java.util.Random;
 
 @Mod.EventBusSubscriber(modid = SlashMod.ID, value = Dist.CLIENT)
 public class Effects {
-    private static final ResourceLocation ARROW = new ResourceLocation(SlashMod.ID, "textures/arrow.png");
     private static final ResourceLocation BOOM = new ResourceLocation(SlashMod.ID, "textures/boom.png");
 
     private static final class Active {
         Net.Fx fx; int age, life; long seed = new Random().nextLong();
+        List<Vec3[]> web;
     }
 
     private static final List<Active> ACTIVE = new ArrayList<>();
@@ -48,9 +48,50 @@ public class Effects {
             case Net.DASH -> 9;
             case Net.CHARGE -> 300;
             case Net.FLY -> fx.delay();
+            case Net.WEB -> fx.delay() + 80;
             default -> 22;
         };
+        if (fx.type() == Net.WEB) a.web = surfaceWeb(fx);
         ACTIVE.add(a);
+    }
+
+    /** Возраст натянутой стрелы в тиках или -1. */
+    static float chargeAge(int entity, float partial) {
+        for (Active a : ACTIVE)
+            if (a.fx.type() == Net.CHARGE && a.fx.entity() == entity) return a.age + partial;
+        return -1;
+    }
+
+    /** Сколько тиков назад эта стрела была выпущена, или -1. */
+    static float releaseAge(int entity, float partial) {
+        for (Active a : ACTIVE)
+            if (a.fx.type() == Net.FLY && a.fx.entity() == entity && a.age < 8) return a.age + partial;
+        return -1;
+    }
+
+    /** Кладём линии паутины на рельеф, пока блоки ещё на месте. */
+    private static List<Vec3[]> surfaceWeb(Net.Fx fx) {
+        var mc = Minecraft.getInstance();
+        List<Vec3[]> out = new ArrayList<>();
+        if (mc.level == null || mc.player == null) return out;
+        Vec3 origin = fx.a(), normal = fx.b();
+        long seed = Double.doubleToRawLongBits(fx.c().x);
+        for (Vec3[] line : WebShape.lines(origin, normal, fx.size(), seed)) {
+            int parts = Math.max(1, (int) (line[0].distanceTo(line[1]) / 1.5));
+            Vec3 prev = null;
+            for (int i = 0; i <= parts; i++) {
+                Vec3 flat = line[0].lerp(line[1], (double) i / parts);
+                var hit = mc.level.clip(new net.minecraft.world.level.ClipContext(
+                        flat.add(normal.scale(5)), flat.subtract(normal.scale(6)),
+                        net.minecraft.world.level.ClipContext.Block.COLLIDER,
+                        net.minecraft.world.level.ClipContext.Fluid.ANY, mc.player));
+                Vec3 p = (hit.getType() == net.minecraft.world.phys.HitResult.Type.MISS ? flat : hit.getLocation())
+                        .add(normal.scale(0.2));
+                if (prev != null) out.add(new Vec3[]{prev, p});
+                prev = p;
+            }
+        }
+        return out;
     }
 
     public static boolean charging() {
@@ -74,7 +115,7 @@ public class Effects {
         GuiGraphics g = event.getGuiGraphics();
         int w = g.guiWidth(), h = g.guiHeight();
         for (Active a : ACTIVE) {
-            if (a.fx.type() != Net.SLASH || a.fx.entity() != mc.player.getId()) continue;
+            if ((a.fx.type() != Net.SLASH && a.fx.type() != Net.WEB) || a.fx.entity() != mc.player.getId()) continue;
             float t = a.age + event.getPartialTick() - a.fx.delay();
             if (t > -5 && t < 0) {
                 g.fill(0, 0, w, h, argb((int) (110 * (t + 5) / 5), 10, 0, 8));
@@ -125,38 +166,38 @@ public class Effects {
                 case Net.SLASH -> slash(buf, m, cam, a, t);
                 case Net.MINI -> mini(buf, m, cam, a, t);
                 case Net.DASH -> dash(buf, m, cam, a, t);
+                case Net.WEB -> web(buf, m, cam, a, t);
                 default -> {}
             }
         }
         Tesselator.getInstance().end();
 
-        // 2) текстуры: стрела светится, взрыв обычный
-        RenderSystem.setShader(GameRenderer::getPositionTexColorShader);
-        RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA);
-        RenderSystem.setShaderTexture(0, ARROW);
-        buf.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_TEX_COLOR);
+        // 2) огненная стрела: светящаяся геометрия
+        RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE);
+        buf.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         for (Active a : ACTIVE) {
             float t = a.age + partial;
             if (a.fx.type() == Net.FLY) {
-                Vec3 pos = a.fx.a().add(a.fx.b().scale(t));
-                arrow(buf, m, cam, pos, a.fx.b().normalize(), 7, 2.2, t);
+                Vec3 dir = a.fx.b().normalize();
+                Vec3 pos = a.fx.a().add(a.fx.b().scale(t)).add(0, -0.3 * Math.max(0, 1 - t / 4), 0);
+                double length = Math.min(4.5, 1.6 + t);
+                FireArrow.draw(buf, m, cam, pos.add(dir.scale(length * 0.5)), dir, length, 1.6, t, a.seed);
+                FireArrow.trail(buf, m, cam, pos, dir, Math.min(14, a.fx.b().length() * t), t, a.seed);
             } else if (a.fx.type() == Net.CHARGE) {
                 Entity e = entity(a);
-                if (e == null) continue;
+                // от первого лица стрела рисуется вместе с руками (ArrowHands)
+                if (e == null || (e == Minecraft.getInstance().player
+                        && Minecraft.getInstance().options.getCameraType().isFirstPerson())) continue;
                 Vec3 look = e.getViewVector(partial);
-                double yaw = Math.toRadians(e.getViewYRot(partial));
-                Vec3 right = new Vec3(-Math.cos(yaw), 0, -Math.sin(yaw));
-                Vec3 up = right.cross(look).normalize();
-                Vec3 eye = e.getEyePosition(partial);
-                Vec3 tail = eye.add(look.scale(0.9)).add(right.scale(0.62)).add(up.scale(-0.46));
-                Vec3 tip = eye.add(look.scale(2.7)).add(right.scale(0.28)).add(up.scale(-0.3));
-                double grow = Math.min(1, 0.3 + t / 12);
-                Vec3 axis = tip.subtract(tail);
-                arrow(buf, m, cam, tail.add(axis.scale(grow)), axis.normalize(), axis.length() * grow, 0.42, t);
+                Vec3 tip = e.getEyePosition(partial).add(look.scale(1.9)).add(0, -0.35, 0);
+                double grow = Math.max(0.05, Math.min(1, (t - 6) / 14.0));
+                FireArrow.draw(buf, m, cam, tip, look, 2.4 * grow, 0.55, t, a.seed);
             }
         }
         Tesselator.getInstance().end();
 
+        RenderSystem.setShader(GameRenderer::getPositionTexColorShader);
+        RenderSystem.blendFunc(GlStateManager.SourceFactor.SRC_ALPHA, GlStateManager.DestFactor.ONE_MINUS_SRC_ALPHA);
         RenderSystem.setShaderTexture(0, BOOM);
         buf.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_TEX_COLOR);
         for (Active a : ACTIVE)
@@ -254,12 +295,31 @@ public class Effects {
         Vec3 from = a.fx.a(), axis = a.fx.b().subtract(from);
         float fade = Math.max(0, 1 - t / a.life);
         Random r = new Random(a.seed);
+        Vec3 forward = axis.normalize();
         for (int i = 0; i < 22; i++) {
-            Vec3 off = rand(r).scale(1.6);
-            double start = r.nextDouble() * 0.4;
+            Vec3 side = rand(r).cross(forward).normalize().scale(1.1 + r.nextDouble());
+            double start = 0.25 + r.nextDouble() * 0.4;
             boolean light = i % 4 == 0;
-            ribbon(buf, m, cam, from.add(off).add(axis.scale(start)), from.add(off).add(axis.scale(start + 0.6)),
-                    0.09, 0.4, light ? 255 : 0, light ? 255 : 0, light ? 255 : 0, (int) (230 * fade));
+            ribbon(buf, m, cam, from.add(side).add(axis.scale(start)), from.add(side).add(axis.scale(start + 0.35)),
+                    0.035, 0.4, light ? 255 : 0, light ? 255 : 0, light ? 255 : 0, (int) (210 * fade));
+        }
+    }
+
+    private static void web(BufferBuilder buf, Matrix4f m, Vec3 cam, Active a, float t) {
+        float s = t - a.fx.delay();
+        if (s < 0 || a.web == null) return;
+        double front = a.fx.size() * Math.min(1, s / 14.0) + 1;
+        float fade = Math.max(0, Math.min(1, (a.life - t) / 20F));
+        boolean white = a.life - t < 30;
+        for (Vec3[] line : a.web) {
+            if (line[0].distanceTo(a.fx.a()) > front) continue;
+            if (white) {
+                ribbon(buf, m, cam, line[0], line[1], 0.25, 0.05, 255, 255, 255, (int) (220 * fade));
+                continue;
+            }
+            ribbon(buf, m, cam, line[0], line[1], 1.1, 0.05, 255, 0, 25, (int) (70 * fade));
+            ribbon(buf, m, cam, line[0], line[1], 0.5, 0.05, 230, 0, 30, (int) (240 * fade));
+            ribbon(buf, m, cam, line[0], line[1], 0.2, 0.05, 8, 0, 0, (int) (255 * fade));
         }
     }
 
@@ -268,7 +328,7 @@ public class Effects {
     }
 
     /** Лента, повёрнутая к камере. sharp: чем меньше, тем длиннее ровная часть. */
-    private static void ribbon(BufferBuilder buf, Matrix4f m, Vec3 cam, Vec3 from, Vec3 to,
+    static void ribbon(BufferBuilder buf, Matrix4f m, Vec3 cam, Vec3 from, Vec3 to,
                                double width, double sharp, int red, int green, int blue, int alpha) {
         int parts = 24;
         Vec3 axis = to.subtract(from);
@@ -286,23 +346,8 @@ public class Effects {
         }
     }
 
-    private static void vertex(BufferBuilder buf, Matrix4f m, Vec3 v, int r, int g, int b, int a) {
+    static void vertex(BufferBuilder buf, Matrix4f m, Vec3 v, int r, int g, int b, int a) {
         buf.vertex(m, (float) v.x, (float) v.y, (float) v.z).color(r, g, b, a).endVertex();
-    }
-
-    /** Стрела из двух скрещенных плоскостей с анимированной текстурой; tip — остриё. */
-    private static void arrow(BufferBuilder buf, Matrix4f m, Vec3 cam, Vec3 tip, Vec3 dir,
-                              double length, double width, float t) {
-        float v0 = ((int) (t / 2) % 4) * 0.25F, v1 = v0 + 0.25F;
-        Vec3 tail = tip.subtract(dir.scale(length));
-        Vec3 s1 = dir.cross(cam.subtract(tip)).normalize().scale(width / 2);
-        Vec3 s2 = dir.cross(s1).normalize().scale(width / 2);
-        for (Vec3 s : new Vec3[]{s1, s2}) {
-            texture(buf, m, tail.add(s), 0, v0, 255);
-            texture(buf, m, tip.add(s), 1, v0, 255);
-            texture(buf, m, tip.subtract(s), 1, v1, 255);
-            texture(buf, m, tail.subtract(s), 0, v1, 255);
-        }
     }
 
     private static void boom(BufferBuilder buf, Matrix4f m, RenderLevelStageEvent event, Active a, float t) {
